@@ -511,6 +511,8 @@ fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
         base.min(ecores)
     } else if parallelism <= 12 {
         base.min(2)
+    } else if parallelism <= 16 {
+        base.min(3)
     } else {
         base
     }
@@ -528,15 +530,18 @@ fn burst_workers_for(base: usize, primary: usize, ecores: usize) -> usize {
     }
 }
 
-/// Opt in to matching the list translators on busy CPUs (@marquezinii, #1276).
-/// Unset and unknown values keep normal priority without reading translator settings.
+/// Keeps DirectStorage streaming workers at least equal to list translators by
+/// default so texture/map streaming is not preempted under `PriorityMode::Demand`,
+/// while allowing explicit `LARP_DSTORAGE_PRIORITY=normal`/`0`/`off` opt-out.
 #[cfg(any(windows, test))]
 fn worker_priority(asked: Option<&str>, translators: impl FnOnce() -> i32) -> i32 {
-    let opt_in = ["match", "above", "1", "on"];
-    if asked.map(str::trim).is_some_and(|v| opt_in.iter().any(|s| v.eq_ignore_ascii_case(s))) {
-        translators().max(0)
-    } else {
+    if asked
+        .map(str::trim)
+        .is_some_and(|v| ["normal", "0", "off"].iter().any(|s| v.eq_ignore_ascii_case(s)))
+    {
         0
+    } else {
+        translators().max(0)
     }
 }
 
@@ -1787,18 +1792,14 @@ mod queue_tests {
     use super::*;
 
     #[test]
-    fn worker_priority_defaults_to_normal() {
-        for asked in [None, Some("normal"), Some("0"), Some("off"), Some(""), Some("unknown")] {
-            assert_eq!(worker_priority(asked, || panic!("no opt-in")), 0);
-        }
-    }
-
-    #[test]
-    fn worker_priority_opt_in_matches_translators_with_a_normal_floor() {
-        for asked in ["match", "above", "1", "on", " MATCH ", "Above"] {
+    fn worker_priority_matches_translators_by_default_and_honors_normal_opt_out() {
+        for asked in [None, Some(""), Some("unknown"), Some("match"), Some("above"), Some("1"), Some("on"), Some(" MATCH ")] {
             for translators in [-1, 0, 1] {
-                assert_eq!(worker_priority(Some(asked), || translators), translators.max(0));
+                assert_eq!(worker_priority(asked, || translators), translators.max(0));
             }
+        }
+        for asked in ["normal", "NORMAL", " normal ", "0", "off", "OFF"] {
+            assert_eq!(worker_priority(Some(asked), || panic!("no translator lookup on explicit normal")), 0);
         }
     }
 
@@ -1824,7 +1825,8 @@ mod queue_tests {
         assert_eq!(streaming_workers(1, 1, 0), 1);
         assert_eq!(streaming_workers(2, 2, 0), 2);
         assert_eq!(streaming_workers(12, 12, 6), 6);
-        assert_eq!(streaming_workers(12, 16, 0), 12);
+        assert_eq!(streaming_workers(12, 16, 0), 3);
+        assert_eq!(streaming_workers(12, 20, 0), 12);
         assert_eq!(dstorage_workers_for(Some(15), 16), 4);
         assert_eq!(dstorage_workers_for(Some(16), 16), 4);
         assert_eq!(dstorage_workers_for(Some(17), 16), 6);

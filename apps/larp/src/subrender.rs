@@ -280,12 +280,12 @@ mod tests {
     }
 
     #[test]
-    fn default_recording_workers_scale_without_oversubscribing_six_core_cpus() {
-        // <= 12T (4C/8T, 6C/12T, 6P+8E bound) -> 6 recording threads; 16T+ -> 8.
+    fn default_recording_workers_scale_without_oversubscribing_mid_sized_cpus() {
+        // <= 16T (4C/8T, 6C/12T, 8C/16T) -> 6 recording threads; >16T -> half up to 8.
         assert_eq!(default_workers(8, 8), Some(6));
         assert_eq!(default_workers(8, 12), Some(6));
-        assert_eq!(default_workers(8, 14), Some(7));
-        assert_eq!(default_workers(8, 16), Some(8));
+        assert_eq!(default_workers(8, 14), Some(6));
+        assert_eq!(default_workers(8, 16), Some(6));
         assert_eq!(default_workers(8, 32), Some(8));
         assert_eq!(default_workers(5, 16), None);
 
@@ -762,17 +762,18 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 
 /// Default recording-thread count when `LARP_SUBRENDER_WORKERS` is unset.
 ///
-/// Scales with half the effective title/frame logical processors (`6` on 6C/12T
-/// or 6P+8E bound pools, `7` on 14T, `8` on 8C/16T+): avoids oversubscribing
-/// 6 physical cores with 8 recording threads alongside 6 deferred-list
-/// translators and trims added-slot thunk/setter-replay work from 3 threads
-/// down to 1, while staying above [`BUILT`] (`5`) so the title's async-compute
-/// switch remains unchanged unless the user explicitly asks for `5`.
+/// Caps at 6 on <=16-thread CPUs (6C/12T, 8C/16T) so recording threads do not
+/// oversubscribe physical cores alongside deferred-list translators, DirectStorage,
+/// and game threads, while scaling up to `most` (8) on >16-thread CPUs.
 fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
     if most <= BUILT {
         return None;
     }
-    Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
+    if logical_frame_threads <= 16 {
+        Some(most.min(6))
+    } else {
+        Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
+    }
 }
 
 /// Parses `LARP_SUBRENDER_WORKERS` if set, otherwise returns [`default_workers`].

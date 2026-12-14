@@ -1296,6 +1296,16 @@ fn fast_cores_enabled() -> bool {
     })
 }
 
+fn threads_for(cpus: usize) -> usize {
+    if cpus <= 12 {
+        (cpus / 3).clamp(2, 4)
+    } else if cpus <= 16 {
+        4
+    } else {
+        (cpus / 2).clamp(4, 8)
+    }
+}
+
 fn threads() -> usize {
     if let Ok(raw) = std::env::var("LARP_THIN_THREADS")
         && let Ok(n) = raw.trim().parse::<usize>()
@@ -1310,12 +1320,7 @@ fn threads() -> usize {
     } else {
         std::thread::available_parallelism().map_or(8, |n| n.get())
     };
-    // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
-    // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
-    // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
-    // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
-    // keeps both title and translator threads off each other's cores.
-    (cpus / 2).clamp(2, 8)
+    threads_for(cpus)
 }
 
 #[cfg(test)]
@@ -2513,6 +2518,15 @@ mod scheduler_tests {
         for asked in ["0", "off", "OFF", "false", "FALSE", "no", " NO "] {
             assert!(!default_on_flag(Some(asked)));
         }
+    }
+
+    #[test]
+    fn translator_threads_avoid_oversubscribing_mid_sized_cpus() {
+        assert_eq!(threads_for(4), 2);
+        assert_eq!(threads_for(8), 2);
+        assert_eq!(threads_for(12), 4);
+        assert_eq!(threads_for(16), 4);
+        assert_eq!(threads_for(24), 8);
     }
 
     fn job(required: bool) -> Arc<Recording> {
