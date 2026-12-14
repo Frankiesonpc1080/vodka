@@ -711,10 +711,10 @@ pub(super) enum Archives {
 }
 
 fn parse_archives(value: Option<&str>) -> Archives {
-    match value.map(str::trim) {
-        Some("1") => Archives::SlowDrives,
-        Some(v) if v.eq_ignore_ascii_case("all") => Archives::All,
-        _ => Archives::Off,
+    match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => Archives::Off,
+        Some("all") => Archives::All,
+        _ => Archives::SlowDrives,
     }
 }
 
@@ -822,16 +822,21 @@ fn query_seek_penalty(volume: &str) -> Option<bool> {
     (ok != 0 && got as usize >= size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>()).then_some(answer.IncursSeekPenalty)
 }
 
+fn window_bytes_for(asked: Option<&str>, archives_on: bool) -> u64 {
+    match asked.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => 0,
+        Some("64") => 64 << 10,
+        Some("128") => 128 << 10,
+        Some("256") => 256 << 10,
+        _ => if archives_on { 64 << 10 } else { 0 },
+    }
+}
+
 /// Optional aligned source windows for nearby zlib requests on a seek-bound
 /// drive. Store them as plain file reads, so no new record format is needed.
 fn window_bytes() -> u64 {
     static SIZE: OnceLock<u64> = OnceLock::new();
-    *SIZE.get_or_init(|| match std::env::var("LARP_DSTORAGE_READAHEAD_KB").ok().as_deref() {
-        Some("64") => 64 << 10,
-        Some("128") => 128 << 10,
-        Some("256") => 256 << 10,
-        _ => 0,
-    })
+    *SIZE.get_or_init(|| window_bytes_for(std::env::var("LARP_DSTORAGE_READAHEAD_KB").ok().as_deref(), archives()))
 }
 
 static WINDOW_HITS: AtomicU64 = AtomicU64::new(0);
@@ -1479,11 +1484,17 @@ mod tests {
 
     #[test]
     fn archive_modes_and_volume_paths_parse() {
-        assert_eq!(parse_archives(None), Archives::Off);
+        assert_eq!(parse_archives(None), Archives::SlowDrives);
         assert_eq!(parse_archives(Some("0")), Archives::Off);
+        assert_eq!(parse_archives(Some("off")), Archives::Off);
         assert_eq!(parse_archives(Some("1")), Archives::SlowDrives);
         assert_eq!(parse_archives(Some(" ALL ")), Archives::All);
-        assert_eq!(parse_archives(Some("yes")), Archives::Off);
+        assert_eq!(parse_archives(Some("yes")), Archives::SlowDrives);
+        assert_eq!(window_bytes_for(None, true), 64 << 10);
+        assert_eq!(window_bytes_for(None, false), 0);
+        assert_eq!(window_bytes_for(Some("0"), true), 0);
+        assert_eq!(window_bytes_for(Some("128"), true), 128 << 10);
+        assert_eq!(window_bytes_for(Some("256"), false), 256 << 10);
         let guid = r"\\?\Volume{0e3f6c2a-1b2c-4d5e-8f90-a1b2c3d4e5f6}";
         assert_eq!(volume_device(&format!(r"{guid}\Games\levels.rpf")), Some(guid));
         assert_eq!(volume_device(r"\\?\Volume{}\x"), None);
