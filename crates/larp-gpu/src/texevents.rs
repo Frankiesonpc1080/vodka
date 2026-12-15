@@ -1244,28 +1244,99 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
-fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
+fn texevent_threads_for(logical: usize, raw: Option<&str>) -> usize {
+    if let Some(n) = raw.and_then(|v| v.trim().parse::<usize>().ok()) {
+        return n.clamp(1, 8);
+    }
+    if logical >= 8 {
+        4
+    } else if logical >= 4 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Deterministic shard index for a texture's title address so every [`Late`]
+/// targeting the same texture runs on the same worker in strict FIFO order.
+fn texevent_shard_for(address: u64, shards: usize) -> usize {
+    if shards <= 1 {
+        return 0;
+    }
+    let mut x = address >> 12;
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    (x as usize) % shards
+}
+
+struct TexeventShard {
+    queue: Mutex<std::collections::VecDeque<Arc<Late>>>,
+    more: std::sync::Condvar,
+}
+
+fn texevent_shard_worker(shard: Arc<TexeventShard>) {
+    crate::host::frame_thread();
+    loop {
+        let next = {
+            let q = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = shard
+                .more
+                .wait_while(q, |q| q.is_empty())
+                .unwrap_or_else(|e| e.into_inner());
+            q.pop_front()
         };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+        if let Some(item) = next {
+            read_late(&item, false);
+        }
+    }
+}
+
+/// Hands `late` to a small sharded pool of texture worker threads (started on
+/// first use) so distinct streamed textures detile across cores ahead of
+/// submissions while all updates for the same texture stay strictly in-order.
+/// Ported from MrEikka/jaxe & VictoryX-dev/Revive#107 (GPL-3.0-or-later).
+fn send_late(late: &Arc<Late>) {
+    static POOL: OnceLock<Vec<Arc<TexeventShard>>> = OnceLock::new();
+    let shards = POOL.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let raw = std::env::var("LARP_TEXEVENT_THREADS").ok();
+        let count = texevent_threads_for(logical, raw.as_deref());
+        let mut shards = Vec::with_capacity(count);
+        for i in 0..count {
+            let shard = Arc::new(TexeventShard {
+                queue: Mutex::new(std::collections::VecDeque::new()),
+                more: std::sync::Condvar::new(),
+            });
+            let s = shard.clone();
+            match std::thread::Builder::new()
+                .name(format!("larp-textures-{i}"))
+                .spawn(move || texevent_shard_worker(s))
+            {
+                Ok(_) => shards.push(shard),
+                Err(e) if shards.is_empty() => {
+                    tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
+                    return Vec::new();
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        worker = i,
+                        requested = count,
+                        "texture events: failed to spawn worker thread, continuing with fewer workers: {e}"
+                    );
+                    break;
+                }
             }
         }
+        tracing::info!(workers = shards.len(), "texture events: sharded texture worker pool started (LARP_TEXEVENT_THREADS)");
+        shards
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if !shards.is_empty() {
+        let shard = &shards[texevent_shard_for(late.address, shards.len())];
+        shard.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(late.clone());
+        shard.more.notify_one();
     }
 }
 
@@ -6213,5 +6284,28 @@ mod arena_tests {
         assert!(!ahead(Some(ARENA), SPARES, false), "spares full");
         assert!(!ahead(Some(ARENA), 0, true), "one is being made");
         assert!(!ahead(Some(0), SPARES - 1, true), "one is being made");
+    }
+
+    #[test]
+    fn texevent_pool_sizing_and_per_texture_sharding() {
+        assert_eq!(super::texevent_threads_for(2, None), 1);
+        assert_eq!(super::texevent_threads_for(4, None), 2);
+        assert_eq!(super::texevent_threads_for(8, None), 4);
+        assert_eq!(super::texevent_threads_for(16, None), 4);
+        assert_eq!(super::texevent_threads_for(16, Some("1")), 1);
+        assert_eq!(super::texevent_threads_for(16, Some("99")), 8);
+        assert_eq!(super::texevent_threads_for(16, Some("0")), 1);
+        // Same texture address always routes to the exact same worker shard.
+        let s1 = super::texevent_shard_for(0x1234_5000, 4);
+        let s2 = super::texevent_shard_for(0x1234_5000, 4);
+        assert_eq!(s1, s2);
+        assert!(s1 < 4);
+        assert_eq!(super::texevent_shard_for(0x1234_5000, 1), 0);
+        // 64 KiB-aligned addresses within one 16 MiB range distribute across all 4 shards.
+        let mut seen = [false; 4];
+        for i in 0..16u64 {
+            seen[super::texevent_shard_for(0x1000_0000 + i * 0x1_0000, 4)] = true;
+        }
+        assert_eq!(seen, [true; 4]);
     }
 }
